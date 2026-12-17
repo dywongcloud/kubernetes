@@ -17,7 +17,10 @@ limitations under the License.
 package debug
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,7 +31,11 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
+	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 	cmdtesting "k8s.io/kubectl/pkg/cmd/testing"
 	"k8s.io/utils/ptr"
 )
@@ -3124,6 +3131,124 @@ func TestDisplayWarning(t *testing.T) {
 			gotWarning := strings.Contains(errOut.String(), "capabilities granted by debug profile may not work")
 			if gotWarning != tc.expectWarning {
 				t.Errorf("displayWarning() warning = %v, want %v, stderr: %q", gotWarning, tc.expectWarning, errOut.String())
+			}
+		})
+	}
+}
+
+func TestDebugByCopyReplaceDeleteOptions(t *testing.T) {
+	conflict := errors.New("UID precondition conflict")
+	for _, tc := range []struct {
+		name string
+		// uid is empty for a target Pod decoded from a file with -f.
+		uid       types.UID
+		replace   bool
+		deleteErr error
+		// wantDelete is nil when the original Pod must not be deleted.
+		wantDelete *metav1.DeleteOptions
+	}{
+		{
+			name: "copy keeps the original Pod",
+			uid:  "target-uid",
+		},
+		{
+			name:       "replace uses the Pod's grace period and UID",
+			uid:        "target-uid",
+			replace:    true,
+			wantDelete: &metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions("target-uid")},
+		},
+		{
+			name:       "replace a Pod decoded from a file has no UID precondition",
+			replace:    true,
+			wantDelete: &metav1.DeleteOptions{},
+		},
+		{
+			name:       "replace reports a failed delete",
+			uid:        "target-uid",
+			replace:    true,
+			deleteErr:  conflict,
+			wantDelete: &metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions("target-uid")},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "target", Namespace: "default", UID: tc.uid},
+				Spec: corev1.PodSpec{
+					NodeName:   "node-1",
+					Containers: []corev1.Container{{Name: "app", Image: "app"}},
+				},
+			}
+			client := fake.NewClientset(target)
+			if tc.deleteErr != nil {
+				client.PrependReactor("delete", "pods", func(clienttesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tc.deleteErr
+				})
+			}
+			applier, err := NewProfileApplier(ProfileLegacy, KeepFlags{InitContainers: true})
+			if err != nil {
+				t.Fatalf("failed to create profile applier: %v", err)
+			}
+			opts := &DebugOptions{
+				CopyTo:    "target-copy",
+				Container: "debugger",
+				Image:     "busybox",
+				Profile:   ProfileLegacy,
+				Applier:   applier,
+				Replace:   tc.replace,
+				podClient: client.CoreV1(),
+				IOStreams: genericiooptions.NewTestIOStreamsDiscard(),
+			}
+
+			_, _, err = opts.debugByCopy(context.Background(), target)
+			if tc.deleteErr == nil && err != nil {
+				t.Fatalf("debugByCopy failed: %v", err)
+			}
+			if tc.deleteErr != nil && !errors.Is(err, tc.deleteErr) {
+				t.Fatalf("debugByCopy error = %v, want %v", err, tc.deleteErr)
+			}
+
+			copyCreateIndex, deleteIndex := -1, -1
+			var deletes []clienttesting.DeleteActionImpl
+			for i, action := range client.Actions() {
+				switch a := action.(type) {
+				case clienttesting.CreateActionImpl:
+					created, ok := a.GetObject().(*corev1.Pod)
+					if !ok || a.GetNamespace() != "default" || created.Name != "target-copy" {
+						continue
+					}
+					copyCreateIndex = i
+					if !slices.ContainsFunc(created.Spec.Containers, func(c corev1.Container) bool {
+						return c.Name == "debugger"
+					}) {
+						t.Error("copy of the Pod was created without the debug container")
+					}
+				case clienttesting.DeleteActionImpl:
+					deleteIndex = i
+					deletes = append(deletes, a)
+				}
+			}
+			if copyCreateIndex < 0 {
+				t.Fatal("copy of the Pod was not created as default/target-copy")
+			}
+			if tc.wantDelete == nil {
+				if len(deletes) != 0 {
+					t.Fatalf("expected no delete, got %d", len(deletes))
+				}
+				return
+			}
+			if len(deletes) != 1 {
+				t.Fatalf("expected one delete, got %d", len(deletes))
+			}
+			if deletes[0].GetNamespace() != "default" || deletes[0].GetName() != "target" {
+				t.Errorf("deleted %s/%s, want default/target", deletes[0].GetNamespace(), deletes[0].GetName())
+			}
+			// A zero grace period removes the Pod before its containers stop, so
+			// the delete has to leave it unset for the API server to default it.
+			if diff := cmp.Diff(*tc.wantDelete, deletes[0].GetDeleteOptions()); diff != "" {
+				t.Errorf("unexpected delete options (-want +got):\n%s", diff)
+			}
+			if deleteIndex <= copyCreateIndex {
+				t.Errorf("delete at action %d must follow the copy's create at action %d", deleteIndex, copyCreateIndex)
 			}
 		})
 	}
